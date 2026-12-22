@@ -3,24 +3,28 @@ name: Build and draft JetBird release
 on:
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: jetbird-draft-release
 
+env:
+  JETBIRD_TAG: v1.10.2
+  JETBIRD_COMMIT: a5316988d4eff960da2d37aa6b595c5c5a3bb4c1
+
 jobs:
   build:
-    name: Build, sign, and stage release APKs
+    name: Build unsigned JetBird APKs
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-26.04
     timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     env:
-      JETBIRD_TAG: v1.10.2
-      JETBIRD_COMMIT: a5316988d4eff960da2d37aa6b595c5c5a3bb4c1
       GOBIN: ${{ github.workspace }}/.tools/go/bin
-      APK_DIR: ${{ github.workspace }}/verified-apks
 
     steps:
       - name: Clone the pinned JetBird release and initialize NetBird
@@ -69,20 +73,42 @@ jobs:
       - name: Assemble ABI-specific and universal release APKs
         run: ./gradlew :app:assembleRelease --stacktrace --no-build-cache --no-configuration-cache --no-daemon
 
-      - name: Sign the release APKs with the configured Android keystore
-        env:
-          APK_KS: ${{ secrets.APK_KS }}
-          APK_KS_ALIAS: ${{ secrets.APK_KS_ALIAS }}
-          APK_KS_PASS: ${{ secrets.APK_KS_PASS }}
-        run: ./scripts/apk_sign.sh
-
-      - name: Verify and stage all five signed APKs
+      - name: Stage the five unsigned release APKs
         run: |
-          mkdir -p "$APK_DIR"
-          for apk in JetBird-{arm64-v8a,armeabi-v7a,universal,x86,x86_64}-release.apk; do
-            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
-            cp "$apk" "$APK_DIR/"
+          mkdir "$RUNNER_TEMP/jetbird-unsigned-apks"
+          for abi in {arm64-v8a,armeabi-v7a,universal,x86,x86_64}; do
+            apk="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
+            [[ -f "$apk" && ! -L "$apk" ]]
+            cp -- "$apk" "$RUNNER_TEMP/jetbird-unsigned-apks/JetBird-$abi-release.apk"
           done
+
+      - name: Upload unsigned APKs for the separate signing job
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jetbird-unsigned-apks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jetbird-unsigned-apks/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign:
+    name: Sign APKs and prepare the draft release
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+
+    env:
+      APK_DIR: ${{ github.workspace }}/verified-apks
+
+    steps:
+      - name: Download unsigned APKs from the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ env.APK_DIR }}
 
       - name: Check out the GitHub release repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +116,14 @@ jobs:
           path: release-repo
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Sign and verify all five release APKs
+        working-directory: release-repo
+        env:
+          APK_KS: ${{ secrets.APK_KS }}
+          APK_KS_ALIAS: ${{ secrets.APK_KS_ALIAS }}
+          APK_KS_PASS: ${{ secrets.APK_KS_PASS }}
+        run: python3 scripts/sign-apks.py
 
       - name: Prepare the local release tag
         working-directory: release-repo
