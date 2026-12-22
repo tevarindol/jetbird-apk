@@ -1,0 +1,106 @@
+name: Build and draft JetBird release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jetbird-draft-release
+
+jobs:
+  build:
+    name: Build, sign, and stage release APKs
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+
+    env:
+      JETBIRD_TAG: v1.10.2
+      JETBIRD_COMMIT: a5316988d4eff960da2d37aa6b595c5c5a3bb4c1
+      GOBIN: ${{ github.workspace }}/.tools/go/bin
+      APK_DIR: ${{ github.workspace }}/verified-apks
+
+    steps:
+      - name: Clone the pinned JetBird release and initialize NetBird
+        run: |
+          git clone --branch "$JETBIRD_TAG" https://codeberg.org/bg443/JetBird.git .
+          test "$(git rev-parse HEAD)" = "$JETBIRD_COMMIT"
+          git submodule update --init --recursive
+
+      - name: Set up Temurin JDK 25 for Gradle
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Go 1.23.1 for NetBird
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.23.1'
+          cache-dependency-path: |
+            netbird/go.mod
+            netbird/go.sum
+            patches/*.patch
+
+      - name: Install Android SDK 37.0, NDK, and build tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platform-tools platforms;android-37.0 ndk;28.2.13676358 build-tools;34.0.0'
+
+      - name: Add the Android 37 platform alias expected by Gradle
+        run: |
+          if [[ ! -d "$ANDROID_HOME/platforms/android-37" ]]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+
+      - name: Install gomobile and gobind
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@c6794c95c70b02ddb1a79d92fec29f8b8ddd8836
+          go install golang.org/x/mobile/cmd/gobind@c6794c95c70b02ddb1a79d92fec29f8b8ddd8836
+
+      - name: Build the patched NetBird Android library
+        run: ./scripts/build_netbird.sh -v
+
+      - name: Cache Gradle dependencies and validate the wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Assemble ABI-specific and universal release APKs
+        run: ./gradlew :app:assembleRelease --stacktrace --no-build-cache --no-configuration-cache --no-daemon
+
+      - name: Sign the release APKs with the configured Android keystore
+        env:
+          APK_KS: ${{ secrets.APK_KS }}
+          APK_KS_ALIAS: ${{ secrets.APK_KS_ALIAS }}
+          APK_KS_PASS: ${{ secrets.APK_KS_PASS }}
+        run: ./scripts/apk_sign.sh
+
+      - name: Verify and stage all five signed APKs
+        run: |
+          mkdir -p "$APK_DIR"
+          for apk in JetBird-{arm64-v8a,armeabi-v7a,universal,x86,x86_64}-release.apk; do
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+            cp "$apk" "$APK_DIR/"
+          done
+
+      - name: Check out the GitHub release repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the local release tag
+        working-directory: release-repo
+        run: git tag "$JETBIRD_TAG"
+
+      - name: Create or update the draft release with verified APKs
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.7
+          workdir: release-repo
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GORELEASER_CURRENT_TAG: ${{ env.JETBIRD_TAG }}

@@ -1,0 +1,26 @@
+version: 2
+
+project_name: jetbird
+
+builds:
+  - skip: true
+
+changelog:
+  disable: true
+
+checksum:
+  disable: true
+
+release:
+  draft: true
+  use_existing_draft: true
+  replace_existing_artifacts: true
+  name_template: "JetBird {{ .Tag }}"
+  target_commitish: "{{ .Commit }}"
+  header: |
+    Built from the pinned [JetBird release on Codeberg](https://codeberg.org/bg443/JetBird/releases/tag/{{ .Tag }}).
+    Upstream commit: `{{ .Env.JETBIRD_COMMIT }}`.
+
+    Includes signed APKs for ARM64, ARMv7, x86, and x86-64, plus a universal APK.
+  extra_files:
+    - glob: "{{ .Env.APK_DIR }}/JetBird-*-release.apk"
